@@ -22,6 +22,7 @@ import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
 
 import org.junit.Rule;
@@ -33,6 +34,9 @@ import reactor.test.StepVerifier;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.core.io.FileSystemResource;
 import org.springframework.core.io.Resource;
+
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
 
 /**
  * @author Arjen Poutsma
@@ -172,6 +176,65 @@ public class PathResourceLookupFunctionTests {
 		// ... including encoded variants
 		expectEmpty(function, "/resources/%77eb-inf/web.xml");
 		expectEmpty(function, "/resources/%6Deta-inf/MANIFEST.MF");
+	}
+
+	@Test  // CVE-2026-22745
+	public void lookupChecksExistsFirst() {
+		AtomicBoolean existsCalled = new AtomicBoolean();
+		AtomicBoolean canReadCalled = new AtomicBoolean();
+		File file = new File("/dev/my.txt") {
+			@Override
+			public boolean exists() {
+				existsCalled.set(true);
+				return false;
+			}
+			@Override
+			public boolean canRead() {
+				canReadCalled.set(true);
+				return false;
+			}
+		};
+		PathResourceLookupFunction function = new PathResourceLookupFunction("/resources/**", createLocation(file));
+
+		StepVerifier.create(function.apply(request("/resources/my.txt")))
+				.expectComplete()
+				.verify();
+		assertTrue(existsCalled.get());
+		assertFalse(canReadCalled.get());
+	}
+
+	@Test  // CVE-2026-22745
+	public void lookupChecksCanReadAfterExists() {
+		AtomicBoolean existsCalled = new AtomicBoolean();
+		AtomicBoolean canReadCalled = new AtomicBoolean();
+		File file = new File("/dev/my.txt") {
+			@Override
+			public boolean exists() {
+				existsCalled.set(true);
+				return true;
+			}
+			@Override
+			public boolean canRead() {
+				canReadCalled.set(true);
+				return false;
+			}
+		};
+		PathResourceLookupFunction function = new PathResourceLookupFunction("/resources/**", createLocation(file));
+
+		StepVerifier.create(function.apply(request("/resources/my.txt")))
+				.expectComplete()
+				.verify();
+		assertTrue(existsCalled.get());
+		assertTrue(canReadCalled.get());
+	}
+
+	private Resource createLocation(File relativeFile) {
+		return new FileSystemResource("/dev/") {
+			@Override
+			public Resource createRelative(String relativePath) {
+				return new FileSystemResource(relativeFile);
+			}
+		};
 	}
 
 	private void expectEmpty(PathResourceLookupFunction function, String requestUri) {
