@@ -17,6 +17,8 @@
 package org.springframework.web.reactive.result.view.script;
 
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -31,11 +33,14 @@ import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.ExpectedException;
+import org.junit.rules.TemporaryFolder;
 import static org.mockito.BDDMockito.*;
 
 import org.springframework.beans.DirectFieldAccessor;
 import org.springframework.context.ApplicationContextException;
 import org.springframework.context.support.StaticApplicationContext;
+import org.springframework.core.io.Resource;
+import org.springframework.web.reactive.resource.ResourceHandlerUtils;
 
 /**
  * Unit tests for {@link ScriptTemplateView}.
@@ -52,6 +57,9 @@ public class ScriptTemplateViewTests {
 
 	@Rule
 	public ExpectedException expectedException = ExpectedException.none();
+
+	@Rule
+	public final TemporaryFolder tempFolder = new TemporaryFolder();
 
 
 	@Before
@@ -182,6 +190,111 @@ public class ScriptTemplateViewTests {
 		this.view.setApplicationContext(this.context);
 		this.expectedException.expectMessage(contains("sharedEngine"));
 	}
+
+	@Test
+	public void resourceLoaderPath() {
+		this.view.setEngine(mock(InvocableScriptEngine.class));
+		this.view.setApplicationContext(this.context);
+		DirectFieldAccessor viewAccessor = new DirectFieldAccessor(this.view);
+		String[] resourceLoaderPaths = (String[]) viewAccessor.getPropertyValue("resourceLoaderPaths");
+		assertArrayEquals(new String[] {"classpath:"}, resourceLoaderPaths);
+
+		this.view.setResourceLoaderPath("classpath:org/springframework/web/reactive/result/view/script/");
+		resourceLoaderPaths = (String[]) viewAccessor.getPropertyValue("resourceLoaderPaths");
+		assertArrayEquals(new String[] {"classpath:org/springframework/web/reactive/result/view/script/"}, resourceLoaderPaths);
+
+		this.view.setResourceLoaderPath("classpath:org/springframework/web/reactive/result/view/script");
+		resourceLoaderPaths = (String[]) viewAccessor.getPropertyValue("resourceLoaderPaths");
+		assertArrayEquals(new String[] {"classpath:org/springframework/web/reactive/result/view/script/"}, resourceLoaderPaths);
+	}
+
+	@Test  // CVE-2026-22737
+	public void getResourceWithRelativeTraversalOutsideResourceLoaderPath() {
+		prepareView("classpath:org/springframework/web/reactive/result/view/script/nashorn/");
+
+		// Sanity check: a template inside the configured location still resolves.
+		assertNotNull(this.view.getResource("template.html"));
+
+		assertNull(this.view.getResource("../empty.txt"));
+		assertNull(this.view.getResource("..\\empty.txt"));
+		assertNull(this.view.getResource("./../empty.txt"));
+		assertNull(this.view.getResource("nested/../../empty.txt"));
+		assertNull(this.view.getResource("../../../../../../../../etc/passwd"));
+	}
+
+	@Test  // CVE-2026-22737
+	public void getResourceWithAbsoluteLocationOutsideResourceLoaderPath() {
+		prepareView("classpath:org/springframework/web/reactive/result/view/script/nashorn/");
+
+		assertNull(this.view.getResource("/org/springframework/web/reactive/result/view/script/empty.txt"));
+		assertNull(this.view.getResource("classpath:org/springframework/web/reactive/result/view/script/empty.txt"));
+		assertNull(this.view.getResource("//org/springframework/web/reactive/result/view/script/empty.txt"));
+	}
+
+	@Test  // CVE-2026-22737
+	public void getResourceWithUrlLocationOutsideResourceLoaderPath() throws Exception {
+		Path tempDir = this.tempFolder.getRoot().toPath();
+		Path secret = tempDir.resolve("secret.txt");
+		Files.write(secret, "secret".getBytes(StandardCharsets.UTF_8));
+		prepareView("classpath:org/springframework/web/reactive/result/view/script/");
+
+		assertNull(this.view.getResource(secret.toUri().toString()));
+		assertNull(this.view.getResource("file:" + secret.toUri().getPath()));
+		assertNull(this.view.getResource("url:" + secret.toUri()));
+	}
+
+	@Test  // CVE-2026-22737
+	public void getResourceWithEncodedTraversalOutsideResourceLoaderPath() throws Exception {
+		Path tempDir = this.tempFolder.getRoot().toPath();
+		Path templates = Files.createDirectories(tempDir.resolve("templates"));
+		Files.write(templates.resolve("template.txt"), "template".getBytes(StandardCharsets.UTF_8));
+		Files.write(tempDir.resolve("secret.txt"), "secret".getBytes(StandardCharsets.UTF_8));
+		prepareView(templates.toUri().toString());
+
+		// Sanity check: a template inside the configured location still resolves.
+		assertNotNull(this.view.getResource("template.txt"));
+
+		assertNull(this.view.getResource("../secret.txt"));
+		assertNull(this.view.getResource("%2E%2E/secret.txt"));
+		assertNull(this.view.getResource("%2e%2e%2Fsecret.txt"));
+		assertNull(this.view.getResource("%252E%252E/secret.txt"));
+		assertNull(this.view.getResource("..%2Fsecret.txt"));
+	}
+
+	@Test  // CVE-2026-22737
+	public void resourceOutsideResourceLoaderPathLocationIsRejected() throws Exception {
+		Path tempDir = this.tempFolder.getRoot().toPath();
+		Path templates = Files.createDirectories(tempDir.resolve("templates"));
+		Files.write(templates.resolve("template.txt"), "template".getBytes(StandardCharsets.UTF_8));
+		Files.write(tempDir.resolve("secret.txt"), "secret".getBytes(StandardCharsets.UTF_8));
+
+		Resource location = this.context.getResource(templates.toUri().toString());
+		Resource inside = this.context.getResource(templates.toUri() + "template.txt");
+		Resource outside = this.context.getResource(tempDir.resolve("secret.txt").toUri().toString());
+		Resource encodedTraversal = this.context.getResource(templates.toUri() + "%2E%2E/secret.txt");
+
+		assertTrue(ResourceHandlerUtils.isResourceUnderLocation(location, inside));
+		assertFalse(ResourceHandlerUtils.isResourceUnderLocation(location, outside));
+		assertFalse(ResourceHandlerUtils.isResourceUnderLocation(location, encodedTraversal));
+	}
+
+	@Test  // CVE-2026-22737
+	public void getResourceWithBlankOrProtectedLocation() {
+		prepareView("classpath:org/springframework/web/reactive/result/view/script/");
+
+		assertNull(this.view.getResource(""));
+		assertNull(this.view.getResource("   "));
+		assertNull(this.view.getResource("../../../../META-INF/MANIFEST.MF"));
+		assertNull(this.view.getResource("WEB-INF/web.xml"));
+	}
+
+	private void prepareView(String resourceLoaderPath) {
+		this.context.refresh();
+		this.view.setResourceLoaderPath(resourceLoaderPath);
+		this.view.setEngine(mock(InvocableScriptEngine.class));
+		this.view.setApplicationContext(this.context);
+	}
+
 
 	private interface InvocableScriptEngine extends ScriptEngine, Invocable {
 	}
